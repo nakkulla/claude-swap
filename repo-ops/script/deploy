@@ -74,6 +74,13 @@ tool_python="$tool_dir/claude-swap/bin/python"
 [ -x "$tool_python" ] || fail "readback: installed tool python is missing"
 
 "$cswap_bin" session --help >/dev/null 2>&1 || fail "readback: installed cswap session --help failed"
+# Older versions exit successfully with the top-level help for an unknown command.
+active_help="$("$cswap_bin" active --help 2>/dev/null)" ||
+    fail "readback: installed cswap active --help failed (exit $?)"
+case "$active_help" in
+    *--hold-timeout*) ;;
+    *) fail "readback: installed cswap active --help is missing --hold-timeout" ;;
+esac
 
 "$tool_python" - "$repo_root" >/dev/null 2>&1 <<'PY' || fail "readback: install source is not this checkout"
 import json

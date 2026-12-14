@@ -6,7 +6,11 @@ import argparse
 import json
 import math
 import os
+import signal
+import stat
 import sys
+import threading
+import time
 
 from claude_swap import __version__, paths, printer
 from claude_swap.exceptions import (
@@ -15,11 +19,14 @@ from claude_swap.exceptions import (
     ValidationError,
 )
 from claude_swap.json_output import (
+    active_failure,
+    active_success,
     command_failure,
     error_envelope,
     login_success,
     remove_success,
 )
+from claude_swap.locking import QueryLock
 from claude_swap.printer import (
     accent,
     bolded,
@@ -30,7 +37,12 @@ from claude_swap.printer import (
     warning,
 )
 from claude_swap.settings import load_ui_settings
-from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.switcher import (
+    ActiveError,
+    ClaudeAccountSwitcher,
+    active_roster,
+    read_active_row,
+)
 
 
 def _prog_name() -> str:
@@ -106,6 +118,191 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
         return [flag, *rest]
 
     return argv
+
+
+class _ActiveParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse normally quotes untrusted arguments, even for a bad float.
+        super().error("--json is required" if message == "--json is required"
+                      else "invalid arguments for active")
+
+
+def _active_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ActiveError("hold_expired")
+    return remaining
+
+
+def _stream_fd(stream) -> int | None:
+    try:
+        return stream.fileno()
+    except (AttributeError, OSError):
+        return None
+
+
+def _active_write(stream, text: str, deadline: float | None = None) -> bool:
+    """Write one line directly, avoiding a buffered flush after a broken pipe.
+
+    With no deadline (in particular, the expiry notice), try just once.
+    """
+    try:
+        fd = _stream_fd(stream)
+        if fd is None:
+            if deadline is not None:
+                _active_remaining(deadline)
+            stream.write(text)
+            stream.flush()
+            return True
+        raw = text.encode("ascii")
+        can_toggle = sys.platform != "win32" or stat.S_ISFIFO(os.fstat(fd).st_mode)
+        restore = can_toggle and os.get_blocking(fd)
+        if restore:
+            os.set_blocking(fd, False)
+        try:
+            while True:
+                if deadline is not None:
+                    _active_remaining(deadline)
+                try:
+                    written = os.write(fd, raw)
+                except BlockingIOError:
+                    written = 0
+                if written or deadline is None:
+                    return written == len(raw)
+                time.sleep(min(0.01, _active_remaining(deadline)))
+        finally:
+            if restore:
+                os.set_blocking(fd, True)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _active_read(fd: int, deadline: float) -> bytes:
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        # select on Windows only supports sockets. A readable pipe may
+        # contain just part of a line, so never call a blocking readline.
+        if stat.S_ISFIFO(os.fstat(fd).st_mode):
+            try:
+                while not _winapi.PeekNamedPipe(msvcrt.get_osfhandle(fd))[0]:
+                    time.sleep(min(0.01, _active_remaining(deadline)))
+            except BrokenPipeError:
+                return b""
+        elif os.isatty(fd):
+            while not msvcrt.kbhit():
+                time.sleep(min(0.01, _active_remaining(deadline)))
+            char = msvcrt.getwch()
+            if char == "\x1a":
+                return b""
+            return b"\n" if char == "\r" else char.encode("utf-8")
+    else:
+        import select
+
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        out = _stream_fd(sys.stdout)
+        if out is not None:
+            poll.register(out, 0)  # also wake on a disconnected reader
+        events = poll.poll(math.ceil(_active_remaining(deadline) * 1000))
+        if any(descriptor == out for descriptor, _ in events):
+            raise ActiveError("output_closed")
+        if not events:
+            raise ActiveError("hold_expired")
+    return os.read(fd, 4096)
+
+
+def _active_checks(deadline: float):
+    fd = _stream_fd(sys.stdin)
+    pending = b""
+    while True:
+        _active_remaining(deadline)
+        if fd is None:
+            chunk = sys.stdin.readline(8).encode("utf-8")
+        else:
+            chunk = _active_read(fd, deadline)
+        if not chunk:
+            if pending:
+                raise ActiveError("protocol_error")
+            return
+        *lines, pending = (pending + chunk).split(b"\n")
+        for line in lines:
+            if line not in (b"check", b"check\r"):
+                raise ActiveError("protocol_error")
+            _active_remaining(deadline)
+            yield
+        # Keep only enough bytes to reject an overlong command on newline.
+        pending = pending[:7]
+
+
+def _active_session(wait: float, hold_timeout: float) -> int:
+    lock = None
+    try:
+        roster = active_roster()
+        lock = QueryLock(roster.parent / ".lock", timeout=wait)
+        try:
+            if not lock.acquire():
+                raise ActiveError("busy")
+        except OSError:
+            raise ActiveError("lock_unavailable") from None
+        deadline = time.monotonic() + hold_timeout
+        first = read_active_row(roster, lock)
+        line = json.dumps(active_success(
+            first.number, first.account_uuid, first.organization_uuid, first.kind,
+        )) + "\n"
+        if not _active_write(sys.stdout, line, deadline):
+            return 1
+        for _ in _active_checks(deadline):
+            if read_active_row(roster, lock) != first:
+                raise ActiveError("identity_mismatch")
+            if not _active_write(sys.stdout, line, deadline):
+                return 1
+        return 0
+    except ActiveError as exc:
+        if exc.code != "output_closed":
+            _active_write(sys.stdout, json.dumps(active_failure(exc.code)) + "\n")
+        return 1
+    except Exception as exc:
+        _active_write(sys.stdout, json.dumps(active_failure("internal_error")) + "\n")
+        _active_write(sys.stderr, type(exc).__name__ + "\n")
+        return 1
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _active_command(argv: list[str]) -> int:
+    parser = _ActiveParser(
+        prog="cswap active", allow_abbrev=False,
+        description="Report the default login's managed account without reading credentials. "
+                    "The switch lock stays held. Send 'check' lines to recheck or close stdin to finish.",
+    )
+    parser.add_argument("--json", action="store_true", help="required, one JSON object per line")
+    parser.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                        help="wait for the switch lock (0 to 60, default 0)")
+    parser.add_argument("--hold-timeout", type=float, default=60, metavar="SECONDS",
+                        help="hold the lock for at most this long (positive, up to 300, default 60)")
+    args = parser.parse_args(argv)
+    if not args.json:
+        parser.error("--json is required")
+    if not 0 <= args.wait <= 60 or not 0 < args.hold_timeout <= 300:
+        parser.error("invalid timeout")
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    if threading.current_thread() is not threading.main_thread():
+        return _active_session(args.wait, args.hold_timeout)
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if sig is not None:
+                previous[sig] = signal.signal(sig, stop)
+        return _active_session(args.wait, args.hold_timeout)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _run_command(argv: list[str]) -> None:
@@ -1227,9 +1424,12 @@ def _menubar_service(args) -> int:
 
 def main() -> None:
     """Main entry point for the CLI."""
+    argv = sys.argv[1:]
+    if argv and argv[0] == "active":
+        sys.exit(_active_command(argv[1:]))
+        return
     force_utf8_output()
     _use_native_tls()
-    argv = sys.argv[1:]
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -1301,6 +1501,7 @@ Commands:
   %(prog)s help                       show this help
   %(prog)s list                       list managed accounts
   %(prog)s status                     show current account
+  %(prog)s active --json              hold the switch lock and check the default login
   %(prog)s switch                     rotate to the next account
   %(prog)s switch <num|email>         switch to a specific account
   %(prog)s add                        add the current account

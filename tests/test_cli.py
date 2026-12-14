@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from claude_swap import __version__
-from claude_swap import cli
+from claude_swap import cli, paths
 from claude_swap.credentials import ActiveCredentials
+from claude_swap.locking import FileLock
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 # src layout: ensure subprocess can find claude_swap
@@ -2288,3 +2294,318 @@ class TestRemoveScripted:
 
         assert len(prompts) == 1 and "permanently remove" in prompts[0]
         assert "3" not in switcher._get_sequence_data()["accounts"]
+
+
+class TestActiveCommand:
+    account = "12345678-abcd-ABCD-5678-901234567890"
+    other = "bbbbbbbb-1234-5678-9012-3456789abcde"
+    org = "aaaaaaaa-0000-0000-0000-000000000001"
+
+    @pytest.fixture
+    def registered(self, temp_home):
+        root = paths.get_backup_root()
+        root.mkdir(parents=True)
+        self.live = paths.get_default_global_config_path()
+        self.roster = root / "sequence.json"
+        self.lock = root / ".lock"
+        self.login = {"emailAddress": "private@example.com", "accountUuid": self.account,
+                      "organizationUuid": self.org, "token": "private-token"}
+        self.row = {"email": self.login["emailAddress"], "uuid": self.account,
+                    "organizationUuid": self.org, "alias": "private-alias"}
+        self.rows = {"1": {"email": "other@example.com", "uuid": self.other,
+                           "organizationUuid": ""}, "3": self.row}
+        self.data = {"sequence": [3, 1], "accounts": self.rows, "activeAccountNumber": 1}
+        self._save()
+        (root / "settings.json").write_text('{"ui":{"theme":"private-theme"}}')
+        return root
+
+    def _save(self):
+        self.roster.write_text(json.dumps(self.data))
+        self.live.write_text(json.dumps({"oauthAccount": self.login}))
+
+    def _run(self, *args, stdin=None, stdout=None, status=0, after_first=None):
+        out = stdout or io.StringIO()
+        err = io.StringIO()
+
+        class Requests(io.StringIO):
+            def readline(self, *a):
+                if after_first and self.tell() == 0:
+                    assert json.loads(out.getvalue())["ok"] is True
+                    after_first()
+                return super().readline(*a)
+
+        source = Requests(stdin or "") if isinstance(stdin, (str, type(None))) else stdin
+        with patch.multiple(sys, argv=["cswap", "active", *args], stdin=source,
+                            stdout=out, stderr=err):
+            try:
+                cli.main()
+            except SystemExit as exc:
+                result = exc.code
+            else:
+                result = 0
+        text = out.getvalue() if stdout is None else ""
+        assert result == status, (text, err.getvalue())
+        assert "private" not in text + err.getvalue()
+        return text, err.getvalue()
+
+    def _failure(self, code, *args, **kwargs):
+        text, err = self._run("--json", *args, status=1, **kwargs)
+        line = json.loads(text.splitlines()[-1])
+        assert line == {"schemaVersion": 1, "ok": False, "error": code,
+                        "message": line["message"]}
+        assert line["message"]
+        return err
+
+    @pytest.mark.parametrize("personal", [False, True])
+    def test_active_success_fields(self, registered, personal):
+        if personal:
+            self.login.pop("organizationUuid")
+            self.row.update(organizationUuid="", kind="api_key")
+            self._save()
+        out, err = self._run("--json", "--wait", "60", "--hold-timeout", "300")
+        assert err == ""
+        assert len(out.splitlines()) == 1
+        assert json.loads(out) == {
+            "schemaVersion": 1, "ok": True,
+            "active": {"number": 3, "accountUuid": self.account,
+                       "organizationUuid": "" if personal else self.org,
+                       "isOrganization": not personal,
+                       "kind": "api_key" if personal else "oauth"},
+        }
+        if os.name == "posix":
+            assert self.lock.stat().st_mode & 0o777 == 0o600
+
+    def test_active_has_no_side_effects(self, registered):
+        for name in ("credentials/1.enc", "cache/usage.json", "claude-swap.log", "configs/3"):
+            path = registered / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"private-data")
+        self.lock.write_bytes(b"keep lock contents")
+
+        def snapshot():
+            return {p: p.read_bytes() for p in Path.home().rglob("*") if p.is_file()}
+
+        original = snapshot()
+        with ExitStack() as stack:
+            blocked = [stack.enter_context(patch("claude_swap." + name)) for name in (
+                "macos_keychain.get_password", "credentials.CredentialStore._read_active_credentials",
+                "credentials.CredentialStore._read_account_credentials", "oauth.try_fetch_usage_for_account",
+                "oauth.try_refresh_oauth_credentials", "oauth.fetch_oauth_profile",
+                "update_check.check_for_update", "cli.load_ui_settings",
+            )]
+            out, _ = self._run("--json", stdin="check\n")
+            assert len(out.splitlines()) == 2
+            for boundary in blocked:
+                boundary.assert_not_called()
+        assert snapshot() == original
+
+    @pytest.mark.parametrize("name", ["session-profile", ".claude"])
+    def test_active_environment(self, temp_home, monkeypatch, name):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / name))
+        self._failure("environment")
+
+    @pytest.mark.parametrize("existing", [True, False])
+    def test_active_no_roster_keeps_migration_possible(self, temp_home, monkeypatch, existing):
+        from claude_swap.models import Platform
+        monkeypatch.setattr(Platform, "detect", lambda: Platform.LINUX)
+        root = paths.get_backup_root()
+        if existing:
+            root.mkdir(parents=True)
+        old = paths.get_legacy_backup_root()
+        old.mkdir()
+        (old / "sequence.json").write_text("{}")
+        self._failure("no_roster")
+        assert root.exists() is existing
+        assert not (root / ".lock").exists()
+        assert paths.migrate_legacy_backup_dir(root)
+        assert (root / "sequence.json").read_text() == "{}"
+
+    def test_active_lock_symlink_refused(self, registered):
+        target = registered / "private-target"
+        target.write_bytes(b"unchanged")
+        try:
+            self.lock.symlink_to(target)
+        except OSError:
+            if os.name == "nt":
+                pytest.skip("creating a symlink requires privileges")
+            raise
+        self._failure("lock_unavailable")
+        assert target.read_bytes() == b"unchanged"
+
+    @pytest.mark.parametrize("file,contents,code", [
+        ("live", None, "no_live_login"), ("live", "broken", "no_live_login"),
+        ("live", '{"oauthAccount":{}}', "no_live_login"),
+        ("roster", "[", "roster_unreadable"), ("roster", "[]", "roster_unreadable"),
+        ("roster", '{"sequence":[1],"accounts":{}}', "roster_unreadable"),
+        ("roster", '{"sequence":[1,1],"accounts":{"1":{}}}', "roster_unreadable"),
+        ("roster", '{"sequence":[true],"accounts":{"1":{}}}', "roster_unreadable"),
+        ("roster", '{"sequence":[0],"accounts":{"0":{}}}', "roster_unreadable"),
+        ("roster", '{"sequence":[1],"accounts":{"1":[]}}', "roster_unreadable"),
+    ])
+    def test_active_file_errors(self, registered, file, contents, code):
+        path = getattr(self, file)
+        if contents is None:
+            path.unlink()
+        else:
+            path.write_text(contents)
+        self._failure(code)
+
+    @pytest.mark.parametrize("source,key,value,code", [
+        ("login", "accountUuid", None, "identity_incomplete"),
+        ("login", "accountUuid", "private@example.com", "identity_incomplete"),
+        ("login", "organizationUuid", "private-token", "identity_incomplete"),
+        ("login", "organizationUuid", False, "identity_incomplete"),
+        ("row", "uuid", None, "identity_incomplete"),
+        ("row", "uuid", "private@example.com", "identity_incomplete"),
+        ("row", "organizationUuid", None, "identity_incomplete"),
+        ("row", "uuid", other, "identity_mismatch"),
+        ("row", "email", "unknown@example.com", "unmanaged"),
+        ("row", "kind", "private-token", "roster_unreadable"),
+    ])
+    def test_active_identity_errors(self, registered, source, key, value, code):
+        record = getattr(self, source)
+        if value is None:
+            record.pop(key)
+        else:
+            record[key] = value
+        self._save()
+        self._failure(code)
+
+    def test_active_rejects_more_than_one_possible_match(self, registered):
+        self.rows["1"] = dict(self.row)
+        self._save()
+        self._failure("ambiguous")
+        del self.rows["1"]["organizationUuid"]
+        self._save()
+        self._failure("identity_incomplete")
+
+    def test_active_unexpected_exception_is_redacted(self, registered):
+        with patch.object(Path, "read_text", side_effect=RuntimeError("private-token")):
+            assert self._failure("internal_error").strip() == "RuntimeError"
+
+    def test_active_busy_and_wait(self, registered):
+        with FileLock(self.lock) as holder:
+            self._failure("busy", "--wait", "0")
+            release = threading.Timer(0.08, holder.release)
+            release.start()
+            try:
+                out, _ = self._run("--json", "--wait", "2")
+                assert json.loads(out)["ok"]
+            finally:
+                release.join()
+
+    def test_active_hold_holds_until_eof(self, registered):
+        def locked():
+            assert not FileLock(self.lock).acquire(timeout=0)
+
+        out, _ = self._run("--json", stdin="check\ncheck\n", after_first=locked)
+        assert len(out.splitlines()) == 3 and len(set(out.splitlines())) == 1
+        with FileLock(self.lock, timeout=0):
+            pass
+
+    @pytest.mark.parametrize("change,code", [
+        ("other", "identity_mismatch"), ("renumber", "identity_mismatch"),
+        ("remove", "lock_replaced"), ("replace", "lock_replaced"),
+        ("purge", "no_roster"), ("logout", "no_live_login"),
+    ])
+    def test_active_recheck(self, registered, change, code):
+        if os.name == "nt" and change in {"remove", "replace"}:
+            pytest.skip("Windows may deny removal of the open lock")
+
+        def mutate():
+            if change == "other":
+                self.login = {"emailAddress": self.rows["1"]["email"], "accountUuid": self.other}
+                self._save()
+            elif change == "renumber":
+                self.rows["1"], self.rows["3"] = self.rows["3"], self.rows["1"]
+                self._save()
+            elif change in {"remove", "replace"}:
+                self.lock.unlink()
+                if change == "replace":
+                    self.lock.touch()
+            elif change == "purge":
+                self.roster.unlink()
+            else:
+                self.live.unlink()
+
+        self._failure(code, stdin="check\n", after_first=mutate)
+        with FileLock(self.lock, timeout=0):
+            pass
+
+    @pytest.mark.parametrize("request_line", ["private-token\n", "check", "che", "\n"])
+    def test_active_protocol_error(self, registered, request_line):
+        self._failure("protocol_error", stdin=request_line)
+
+    @pytest.mark.parametrize("pending", [b"", b"chec", b"check\nchec"])
+    def test_active_hold_deadline_releases_lock(self, registered, pending):
+        reader, writer = os.pipe()
+        replies, output = os.pipe()
+        with os.fdopen(replies) as sink, os.fdopen(reader) as source, os.fdopen(writer, "wb") as peer:
+            with os.fdopen(output, "w") as out:
+                peer.write(pending)
+                peer.flush()
+                start = time.monotonic()
+                self._run("--json", "--hold-timeout", "0.15", stdin=source, stdout=out, status=1)
+                assert 0.1 <= time.monotonic() - start < 2
+                with FileLock(self.lock, timeout=0):
+                    pass
+            lines = [json.loads(line) for line in sink]
+            assert len(lines) == pending.count(b"\n") + 2
+            assert lines[0]["ok"] and lines[-1]["error"] == "hold_expired"
+
+    @pytest.mark.parametrize("closed", [True, False])
+    def test_active_output_closed_or_full_releases_lock(self, registered, closed):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as peer, os.fdopen(writer, "w") as out:
+            if closed:
+                peer.close()
+            else:
+                os.set_blocking(writer, False)
+                try:
+                    while os.write(writer, b"x" * 4096):
+                        pass
+                except BlockingIOError:
+                    pass
+                finally:
+                    os.set_blocking(writer, True)
+            start = time.monotonic()
+            self._run("--json", "--hold-timeout", "0.15", stdout=out, status=1)
+            if not closed:
+                assert 0.1 <= time.monotonic() - start < 2
+            with FileLock(self.lock, timeout=0):
+                pass
+
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT] +
+                             ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else []))
+    def test_active_signal_releases_lock(self, registered, sig):
+        previous = signal.getsignal(sig)
+
+        def interrupt():
+            if signal.getsignal(sig) == previous:
+                pytest.fail("refusing to signal the test runner without a handler")
+            signal.raise_signal(sig)
+
+        self._run("--json", after_first=interrupt, status=128 + sig)
+        assert signal.getsignal(sig) == previous
+        with FileLock(self.lock, timeout=0):
+            pass
+
+    @pytest.mark.parametrize("args", [
+        [], ["--json", "--hold"], ["--json", "private-token"],
+        ["--json", "--wait", "-1"], ["--json", "--wait", "61"],
+        ["--json", "--wait", "nan"], ["--json", "--wait", "private-token"],
+        ["--json", "--hold-timeout", "0"], ["--json", "--hold-timeout", "301"],
+        ["--json", "--hold-timeout", "inf"], ["--json", "--hold-timeout", "nan"],
+    ])
+    def test_active_usage_errors(self, registered, args):
+        out, err = self._run(*args, status=2)
+        assert out == "" and "cswap active" in err
+        if not args:
+            assert "--json is required" in err
+        assert not self.lock.exists()
+
+    def test_active_help(self, registered):
+        out, err = self._run("--help")
+        assert "cswap active" in out and "--hold-timeout" in out
+        assert err == ""
+        assert not self.lock.exists()
