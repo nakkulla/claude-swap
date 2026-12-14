@@ -34,6 +34,10 @@ esac
 
 CSWAP_SHIM = """#!/bin/sh
 printf 'cswap %s\\n' "$*" >> "$FAKE_UV_LOG"
+if [ "$*" = "active --help" ]; then
+    printf '%s\\n' "${FAKE_CSWAP_ACTIVE_HELP-usage: cswap active --json [--hold-timeout SECONDS]}"
+    exit "${FAKE_CSWAP_ACTIVE_RC:-0}"
+fi
 exit "${FAKE_CSWAP_RC:-0}"
 """
 
@@ -141,6 +145,7 @@ def test_success_installs_non_editable_and_reads_back(env):
     )
     assert env.installs == [f"tool install --force --reinstall {env.resolved_root}"]
     assert "cswap session --help" in env.calls
+    assert "cswap active --help" in env.calls
     assert (env.root / ".worktrees" / ".repo-ops-deploy.lock").exists()
 
 
@@ -203,6 +208,24 @@ def test_installed_cswap_help_failure_fails(env):
 
     assert result.returncode != 0
     assert "session --help" in result.stderr
+    assert "ok:" not in result.stdout
+
+
+def test_installed_cswap_active_help_failure_fails(env):
+    result = env.run(FAKE_CSWAP_ACTIVE_RC="2")
+
+    assert result.returncode == 1
+    assert "active --help" in result.stderr
+    assert "ok:" not in result.stdout
+
+
+def test_installed_cswap_generic_help_fails_active_readback(env):
+    result = env.run(FAKE_CSWAP_ACTIVE_HELP="usage: cswap <command> [args] [options]\nprivate-marker")
+
+    assert result.returncode == 1
+    assert len(result.stderr.splitlines()) == 1
+    assert "active --help" in result.stderr and "--hold-timeout" in result.stderr
+    assert "private-marker" not in result.stdout + result.stderr
     assert "ok:" not in result.stdout
 
 

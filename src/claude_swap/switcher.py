@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import threading
 import sys
 import time
@@ -52,7 +53,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     shared_credential_fields,
 )
 from claude_swap.fsutil import read_text_with_retry
-from claude_swap.locking import FileLock
+from claude_swap.locking import FileLock, QueryLock
 from claude_swap.logging_config import setup_logging
 from claude_swap.models import (
     AccountSnapshot,
@@ -79,6 +80,7 @@ from claude_swap.paths import (
     get_backup_root,
     get_credentials_path,
     get_default_claude_config_home,
+    get_default_global_config_path,
     get_global_config_path,
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
@@ -279,6 +281,128 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left.resolve() == right.resolve()
     except OSError:  # unreadable mount / permission — compare as written
         return left == right
+
+
+class ActiveError(Exception):
+    """A public error code only. No file contents belong in this protocol."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclasses.dataclass(frozen=True)
+class ActiveRow:
+    number: int
+    account_uuid: str
+    organization_uuid: str
+    kind: str = dataclasses.field(compare=False)
+
+
+def active_roster() -> Path:
+    """Check for a public roster before creating even the switch lock."""
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        try:
+            if get_global_config_path().resolve() != get_default_global_config_path().resolve():
+                raise ActiveError("environment")
+        except (OSError, RuntimeError):
+            raise ActiveError("environment") from None
+    roster = get_backup_root() / "sequence.json"
+    try:
+        if not stat.S_ISREG(roster.stat().st_mode):
+            raise ActiveError("roster_unreadable")
+    except (FileNotFoundError, NotADirectoryError):
+        raise ActiveError("no_roster") from None
+    except OSError:
+        raise ActiveError("roster_unreadable") from None
+    return roster
+
+
+def _unique_object(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def _invalid_constant(value: str):
+    raise ValueError("Non-finite JSON number")
+
+
+def _active_object(path: Path, invalid: str, missing: str) -> dict:
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ActiveError(invalid)
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_constant,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        raise ActiveError(missing) from None
+    except (ValueError, RecursionError, OSError):
+        raise ActiveError(invalid) from None
+    if not isinstance(data, dict):
+        raise ActiveError(invalid)
+    return data
+
+
+def _checked_uuid(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ):
+        raise ActiveError("identity_incomplete")
+    return value
+
+
+def read_active_row(roster: Path, lock: QueryLock) -> ActiveRow:
+    """Read only the default login and roster, without constructing a switcher."""
+    if not lock.is_current():
+        raise ActiveError("lock_replaced")
+    config = _active_object(get_default_global_config_path(), "no_live_login", "no_live_login")
+    login = config.get("oauthAccount")
+    email = login.get("emailAddress") if isinstance(login, dict) else None
+    if not isinstance(email, str) or not email.strip():
+        raise ActiveError("no_live_login")
+    uuid = _checked_uuid(login.get("accountUuid"))
+    org = login.get("organizationUuid")
+    org = "" if org is None or org == "" else _checked_uuid(org)
+
+    data = _active_object(roster, "roster_unreadable", "no_roster")
+    sequence = data.get("sequence")
+    rows = data.get("accounts")
+    if (
+        not isinstance(sequence, list)
+        or not isinstance(rows, dict)
+        or any(type(n) is not int or n <= 0 for n in sequence)
+        or len(sequence) != len(rows)
+        or {str(n) for n in sequence} != rows.keys()
+        or any(not isinstance(row, dict) for row in rows.values())
+    ):
+        raise ActiveError("roster_unreadable")
+
+    candidates = []
+    for number in sequence:
+        row = rows[str(number)]
+        if row.get("email") != email:
+            continue
+        if "organizationUuid" not in row:
+            raise ActiveError("identity_incomplete")
+        if row["organizationUuid"] == org:
+            candidates.append((number, row))
+    if not candidates:
+        raise ActiveError("unmanaged")
+    if len(candidates) != 1:
+        raise ActiveError("ambiguous")
+    number, row = candidates[0]
+    if _checked_uuid(row.get("uuid")) != uuid:
+        raise ActiveError("identity_mismatch")
+    kind = row.get("kind", "oauth")
+    if kind not in ("oauth", "api_key"):
+        raise ActiveError("roster_unreadable")
+    if not lock.is_current():
+        raise ActiveError("lock_replaced")
+    return ActiveRow(number, uuid, org, kind)
 
 
 def _sweep_legacy_keyring(usernames: list[str], removed_items: list[str]) -> None:

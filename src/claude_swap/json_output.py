@@ -383,6 +383,43 @@ def command_failure(code: str, message: str) -> dict:
     }
 
 
+_ACTIVE_MESSAGES = {
+    "environment": "Only the default Claude profile is supported.",
+    "no_roster": "No account roster was found.",
+    "lock_unavailable": "The switch lock could not be opened safely.",
+    "busy": "The switch lock is busy.",
+    "lock_replaced": "The switch lock was removed or replaced.",
+    "no_live_login": "No readable Claude login was found.",
+    "roster_unreadable": "The account roster is unreadable or invalid.",
+    "unmanaged": "The current login is not managed.",
+    "ambiguous": "Multiple accounts match the current login.",
+    "identity_incomplete": "The account identity is incomplete or invalid.",
+    "identity_mismatch": "The account identity does not match.",
+    "hold_expired": "The switch lock hold expired.",
+    "protocol_error": "Expected a check line or end of input.",
+    "output_closed": "The output stream is unavailable.",
+    "internal_error": "The active account could not be checked.",
+}
+
+
+def active_failure(code: str) -> dict:
+    return command_failure(code, _ACTIVE_MESSAGES[code])
+
+
+def active_success(number: int, account_uuid: str, organization_uuid: str, kind: str) -> dict:
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "ok": True,
+        "active": {
+            "number": number,
+            "accountUuid": account_uuid,
+            "organizationUuid": organization_uuid,
+            "isOrganization": bool(organization_uuid),
+            "kind": kind,
+        },
+    }
+
+
 def login_success(outcome: str, number: int, email: str) -> dict:
     """``cswap login``'s success line; ``outcome`` is ``updated`` or ``added``."""
     return {
